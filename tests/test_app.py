@@ -112,7 +112,7 @@ def test_place_in_url_is_restored_and_shows_the_verdict_first(monkeypatch):
     at.run()
     assert not at.exception
     assert not at.selectbox or all("Which one" not in s.label for s in at.selectbox)  # single place: no dropdown
-    assert list(m.label for m in at.metric)[0] == "US AQI right now (modelled)"
+    assert [m.label for m in at.metric][0] == "US AQI right now (modelled)"
     assert any("Hyderabad, Telangana, India" in c.value for c in at.caption)
 
 
@@ -131,7 +131,7 @@ def test_visitor_can_bring_their_own_key_and_it_is_not_kept_in_results(monkeypat
 
     def fake_explain(context, question, api_key, model, client=None):
         calls.append((api_key, model))
-        return {"text": "AI says hello", "used_ai": True, "note": None}
+        return {"text": "AI says hello", "note": None}
 
     monkeypatch.setattr("breathewise.assistant.explain", fake_explain)
     at = click_build(sample_app())
@@ -149,9 +149,22 @@ def test_shared_key_is_capped_per_session(monkeypatch):
     no_network(monkeypatch)
     monkeypatch.setenv("GEMINI_API_KEY", "server-key")
     monkeypatch.setattr("breathewise.assistant.explain",
-                        lambda *a, **k: {"text": "ok", "used_ai": True, "note": None})
+                        lambda *a, **k: {"text": "ok", "note": None})
     at = click_build(sample_app())
     assert not any(t.key == "user_gemini_key" for t in at.text_input)
     at.session_state["ai_calls"] = 5
     at.run()
     assert any("AI questions per visit" in w.value for w in at.warning)
+
+
+def test_markdown_in_a_crafted_place_url_is_not_rendered(monkeypatch):
+    no_network(monkeypatch)
+    sample = dp.load_sample()
+    monkeypatch.setattr(dp, "fetch_air_quality", lambda lat, lon: {**sample, "is_sample": False})
+    at = AppTest.from_file(APP, default_timeout=15)
+    at.query_params.update({"place": "![x](http://evil.example/p.png)", "lat": "17.3850", "lon": "78.4867"})
+    at.run()
+    assert not at.exception
+    shown = " ".join(c.value for c in at.caption)
+    assert "evil.example" in shown  # the text survives as plain words...
+    assert "![" not in shown and "](" not in shown  # ...but the Markdown syntax does not

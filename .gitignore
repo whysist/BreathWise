@@ -17,3 +17,7 @@ __pycache__/
 Thumbs.db
 .vscode/
 .idea/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

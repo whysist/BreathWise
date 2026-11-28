@@ -22,7 +22,7 @@ Deliberately out of scope: accounts, database, backend server, community posts o
 - For much of the world the CAMS global grid is about 45 km, so values describe a wide area, not a street or a home. The forecast refreshes on a multi-hour cycle.
 - The AQI shown is the provider's own **US AQI** (US EPA scale), shown as-is and labelled. It is not India's National AQI (CPCB), which uses different breakpoints, so it can differ from AQI figures in Indian apps. The app never converts or recomputes an Indian AQI.
 - If the API fails, returns malformed data or stale timestamps, the app shows an "unavailable" state with a retry button. It never substitutes invented readings.
-- Sample data (`sample_data/air_quality_sample.json`) is synthetic. It is only shown when you tick "Show sample data instead", and is labelled "Sample data — not live" everywhere.
+- Sample data (`sample_data/air_quality_sample.json`) is synthetic. It is only shown when you tick "Use sample data" (under "No place in mind?"), and is labelled "Sample data — not live" everywhere.
 - Recommendations describe the *direction* of likely benefit only. The app cannot measure a change in neighbourhood air or a numerical reduction in personal health risk.
 
 ## Setup
@@ -53,11 +53,16 @@ streamlit run app.py
 
 Opens at http://localhost:8501. No key is needed.
 
-## Tests
+## Tests and checks
 
 ```
-python -m pytest
+pip install -r requirements-dev.txt
+python -m pytest        # tests
+ruff check .            # lint
+mypy                    # types
 ```
+
+The same three commands run in CI (`.github/workflows/ci.yml`); their settings live in `pyproject.toml`.
 
 Tests mock all HTTP and the LLM client; they need no network or API key. They cover the recommendation rules, forecast edge cases (missing values, malformed or empty data, missing timestamps), coordinate and distance validation, API failure handling, the LLM fallbacks, and Streamlit `AppTest` smoke tests.
 
@@ -101,13 +106,17 @@ How the model is used: it is called only after the rules have produced the plan,
 ## Project layout
 
 ```
-app.py                       Streamlit UI composition
-breathewise/data_provider.py Open-Meteo HTTP, validation, sample loader
+app.py                         Streamlit UI composition (one render_* function per section)
+breathewise/data_provider.py   Open-Meteo HTTP, validation, sample loader
 breathewise/recommendations.py Deterministic rules, preference validation, checklist
-breathewise/assistant.py     Optional LLM call and template fallback
-breathewise/formatting.py    Small display helpers
-tests/                       pytest suite (no network)
-sample_data/                 Synthetic, clearly labelled demo data
+breathewise/assistant.py       Optional LLM call and template fallback
+breathewise/formatting.py      Small display helpers and the AQI scale
+breathewise/texts.py           Disclaimers and notices shown in more than one place
+breathewise/common.py          Tiny shared helpers (time parsing, number check)
+tests/                         pytest suite (no network)
+sample_data/                   Synthetic, clearly labelled demo data
+pyproject.toml                 ruff, mypy and pytest settings
+requirements-dev.txt           Test and lint tooling (requirements.txt is runtime only)
 ```
 
 ## Assumptions and known limitations
@@ -115,5 +124,6 @@ sample_data/                 Synthetic, clearly labelled demo data
 - Forecast windows use the US AQI (falling back to PM2.5); "lower/higher" needs at least 12 valid hourly points, a gap of at least 10 AQI points (5 μg/m³ for PM2.5) and at least 25 %, and windows that do not overlap. Otherwise only general guidance is shown.
 - The live API returns the current day plus the next; the chart shows what remains from the current hour, so "48 hours" is usually about 38 to 48 hours.
 - Chart pollutant selection and recommendations are English-only.
+- A place name arriving through the URL (`?place=`) is reduced to letters, digits and light punctuation, so a crafted link cannot inject Markdown, images or HTML into the page.
 - The LLM path is covered by mocked tests only; it has not been exercised against a live Gemini key in this repository's test run.
 - The Streamlit copy-to-clipboard control is the built-in icon on the checklist code block.

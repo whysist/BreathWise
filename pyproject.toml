@@ -1,0 +1,21 @@
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "C4", "UP", "SIM", "RET", "PIE", "PLC0415"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test fakes must match the signature of what they replace, so unused arguments are expected there.
+"tests/*" = ["B905"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
+files = ["app.py", "breathewise"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

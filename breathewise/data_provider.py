@@ -10,9 +10,13 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from pathlib import Path
+from typing import Any
 
 import requests
+
+from .common import is_number, parse_time
 
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -32,12 +36,20 @@ FIELDS = {AQI_KEY: "US AQI", **POLLUTANTS}  # everything requested from the API
 DEFAULT_UNIT = "μg/m³"
 
 REQUEST_TIMEOUT_S = 10
+REQUEST_ATTEMPTS = 2  # first try + one retry
+MIN_QUERY_LEN = 2
 MAX_QUERY_LEN = 100
+MAX_LABEL_LEN = 200
 MAX_FORECAST_HOURS = 48
 MAX_PLAUSIBLE_VALUE = 10000.0  # µg/m³; anything above is treated as malformed
+MAX_LATITUDE = 90.0
+MAX_LONGITUDE = 180.0
 STALE_AFTER = timedelta(hours=6)
 _USER_AGENT = "BreatheWise/1.0 (educational clean-air assistant)"
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+# Letters, digits, spaces and common name punctuation. Everything else (Markdown and HTML syntax) is dropped.
+# \w also matches "_", which is Markdown emphasis, so it is removed explicitly.
+_UNSAFE_LABEL_CHARS = re.compile(r"[^\w\s,.'’()\-]|_")
 
 
 class DataUnavailable(Exception):
@@ -47,55 +59,53 @@ class DataUnavailable(Exception):
 # --------------------------------------------------------------------------- #
 # Validation helpers
 # --------------------------------------------------------------------------- #
-def _num(value) -> float | None:
+def _num(value: object) -> float | None:
     """Return a clean non-negative float, or None. Never guesses."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if not is_number(value):
         return None
-    value = float(value)
-    if not math.isfinite(value) or value < 0 or value > MAX_PLAUSIBLE_VALUE:
-        return None
-    return value
+    number = float(value)
+    return number if 0 <= number <= MAX_PLAUSIBLE_VALUE else None
 
 
-def validate_coordinates(latitude, longitude) -> tuple[float, float]:
+def validate_coordinates(latitude: object, longitude: object) -> tuple[float, float]:
     """Return (lat, lon) as floats, or raise ValueError."""
     try:
         if isinstance(latitude, bool) or isinstance(longitude, bool):
             raise TypeError
-        lat, lon = float(latitude), float(longitude)
+        lat, lon = float(latitude), float(longitude)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         raise ValueError("Latitude and longitude must be numbers.") from None
     if not (math.isfinite(lat) and math.isfinite(lon)):
         raise ValueError("Latitude and longitude must be finite numbers.")
-    if not -90.0 <= lat <= 90.0:
-        raise ValueError("Latitude must be between -90 and 90.")
-    if not -180.0 <= lon <= 180.0:
-        raise ValueError("Longitude must be between -180 and 180.")
+    if abs(lat) > MAX_LATITUDE:
+        raise ValueError(f"Latitude must be between -{MAX_LATITUDE:.0f} and {MAX_LATITUDE:.0f}.")
+    if abs(lon) > MAX_LONGITUDE:
+        raise ValueError(f"Longitude must be between -{MAX_LONGITUDE:.0f} and {MAX_LONGITUDE:.0f}.")
     return lat, lon
 
 
-def clean_text(value, max_len: int) -> str:
+def clean_text(value: object, max_len: int) -> str:
     """Strip control characters, collapse whitespace and cap length."""
     text = _CONTROL_CHARS.sub(" ", str(value))
     return " ".join(text.split())[:max_len]
 
 
-def _parse_time(value) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
+def safe_place_label(value: object, max_len: int = MAX_LABEL_LEN) -> str:
+    """A place label that is safe to show as Markdown or pass to the LLM.
+
+    Used for labels that arrive through the URL, which anyone can craft. Place names only need letters, digits and
+    light punctuation, so Markdown/HTML syntax (links, images, tags) is removed rather than escaped.
+    """
+    return " ".join(_UNSAFE_LABEL_CHARS.sub("", clean_text(value, max_len)).split())
 
 
 # --------------------------------------------------------------------------- #
 # HTTP
 # --------------------------------------------------------------------------- #
-def _get_json(url: str, params: dict) -> dict:
+def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
     """GET with a timeout, a status check and at most one retry."""
     last_problem = "The data service did not respond."
-    for _attempt in range(2):
+    for _ in range(REQUEST_ATTEMPTS):
         try:
             response = requests.get(
                 url, params=params, timeout=REQUEST_TIMEOUT_S,
@@ -106,11 +116,12 @@ def _get_json(url: str, params: dict) -> dict:
             continue
         except requests.RequestException:
             raise DataUnavailable("The data request failed.") from None
-        if response.status_code >= 500 or response.status_code == 429:
+        status = response.status_code
+        if status >= HTTPStatus.INTERNAL_SERVER_ERROR or status == HTTPStatus.TOO_MANY_REQUESTS:
             last_problem = "The data service is busy or temporarily down."
             continue
-        if response.status_code != 200:
-            raise DataUnavailable(f"The data service returned an error (HTTP {response.status_code}).")
+        if status != HTTPStatus.OK:
+            raise DataUnavailable(f"The data service returned an error (HTTP {status}).")
         try:
             payload = response.json()
         except ValueError:
@@ -124,43 +135,73 @@ def _get_json(url: str, params: dict) -> dict:
 # --------------------------------------------------------------------------- #
 # Geocoding
 # --------------------------------------------------------------------------- #
-def search_places(query: str, count: int = 6) -> list[dict]:
+def _place_from_result(item: object) -> dict[str, Any] | None:
+    """One geocoding result as a place dict, or None when it is unusable."""
+    if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+        return None
+    try:
+        lat, lon = validate_coordinates(item.get("latitude"), item.get("longitude"))
+    except ValueError:
+        return None  # unusable coordinates
+    name = clean_text(item["name"], 80)
+    if not name:
+        return None
+    region = clean_text(item.get("admin1") or "", 80)
+    country = clean_text(item.get("country") or "", 80)
+    parts: list[str] = []
+    for part in (name, region, country):
+        if part and part not in parts:
+            parts.append(part)
+    return {"name": name, "region": region, "country": country,
+            "latitude": lat, "longitude": lon, "label": ", ".join(parts)}
+
+
+def search_places(query: str, count: int = 6) -> list[dict[str, Any]]:
     """Resolve a place name to candidate places. Raises ValueError on bad input."""
     query = clean_text(query or "", MAX_QUERY_LEN)
-    if len(query) < 2:
-        raise ValueError("Please enter at least 2 characters for the place name.")
-    payload = _get_json(
-        GEOCODING_URL,
-        {"name": query, "count": max(1, min(int(count), 10)), "language": "en", "format": "json"},
-    )
-    places = []
-    for item in payload.get("results") or []:
-        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            continue
-        try:
-            lat, lon = validate_coordinates(item.get("latitude"), item.get("longitude"))
-        except ValueError:
-            continue  # skip results with unusable coordinates
-        name = clean_text(item["name"], 80)
-        region = clean_text(item.get("admin1") or "", 80)
-        country = clean_text(item.get("country") or "", 80)
-        if not name:
-            continue
-        parts = []
-        for part in (name, region, country):
-            if part and part not in parts:
-                parts.append(part)
-        places.append({
-            "name": name, "region": region, "country": country,
-            "latitude": lat, "longitude": lon, "label": ", ".join(parts),
-        })
-    return places
+    if len(query) < MIN_QUERY_LEN:
+        raise ValueError(f"Please enter at least {MIN_QUERY_LEN} characters for the place name.")
+    payload = _get_json(GEOCODING_URL, {"name": query, "count": count, "language": "en", "format": "json"})
+    places = (_place_from_result(item) for item in payload.get("results") or [])
+    return [place for place in places if place]
 
 
 # --------------------------------------------------------------------------- #
 # Air quality
 # --------------------------------------------------------------------------- #
-def parse_air_quality(payload: dict, now_utc: datetime | None = None, allow_past: bool = False) -> dict:
+def _parse_units(payload: dict[str, Any]) -> dict[str, str]:
+    raw = payload.get("hourly_units")
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: "" if key == AQI_KEY else (raw[key] if isinstance(raw.get(key), str) else DEFAULT_UNIT)
+            for key in FIELDS}
+
+
+def _ensure_fresh(current_time: datetime | None, utc_offset: object, now_utc: datetime) -> None:
+    """Raise DataUnavailable when the model's "current" time is more than STALE_AFTER behind local time."""
+    if current_time is None or not isinstance(utc_offset, int) or isinstance(utc_offset, bool):
+        return
+    local_now = now_utc.replace(tzinfo=None) + timedelta(seconds=utc_offset)
+    if local_now - current_time > STALE_AFTER:
+        raise DataUnavailable("The forecast data looks out of date, so it is not being shown.")
+
+
+def _parse_rows(hourly_raw: dict[str, Any], anchor: datetime | None) -> list[dict[str, Any]]:
+    """Hourly rows from `anchor` onwards (all rows when anchor is None), capped at MAX_FORECAST_HOURS."""
+    rows: list[dict[str, Any]] = []
+    for i, raw_time in enumerate(hourly_raw["time"]):
+        t = parse_time(raw_time)
+        if t is None or (anchor is not None and t < anchor):
+            continue
+        row: dict[str, Any] = {"time": t.strftime("%Y-%m-%dT%H:%M")}
+        for key in FIELDS:
+            series = hourly_raw.get(key)
+            row[key] = _num(series[i]) if isinstance(series, list) and i < len(series) else None
+        rows.append(row)
+    return rows[:MAX_FORECAST_HOURS]
+
+
+def parse_air_quality(payload: dict[str, Any], now_utc: datetime | None = None,
+                      allow_past: bool = False) -> dict[str, Any]:
     """Validate an Open-Meteo air-quality payload and normalise it.
 
     Returns {"provider", "timezone", "units", "current": {"time", "values"},
@@ -174,34 +215,16 @@ def parse_air_quality(payload: dict, now_utc: datetime | None = None, allow_past
     if not isinstance(hourly_raw, dict) or not isinstance(hourly_raw.get("time"), list):
         raise DataUnavailable("The forecast is missing hourly data.")
 
-    units_raw = payload.get("hourly_units") if isinstance(payload.get("hourly_units"), dict) else {}
-    units = {key: (units_raw.get(key) if isinstance(units_raw.get(key), str) else DEFAULT_UNIT)
-             if key != AQI_KEY else "" for key in FIELDS}
-
     # Anchor = the model's "current" hour; the forecast starts from there.
-    current_raw = payload.get("current") if isinstance(payload.get("current"), dict) else {}
-    current_time = _parse_time(current_raw.get("time"))
-    offset = payload.get("utc_offset_seconds")
+    current_raw = payload.get("current")
+    current_raw = current_raw if isinstance(current_raw, dict) else {}
+    current_time = parse_time(current_raw.get("time"))
     now_utc = now_utc or datetime.now(timezone.utc)
-    if current_time is not None and isinstance(offset, int) and not isinstance(offset, bool) and not allow_past:
-        local_now = now_utc.replace(tzinfo=None) + timedelta(seconds=offset)
-        if local_now - current_time > STALE_AFTER:
-            raise DataUnavailable("The forecast data looks out of date, so it is not being shown.")
-    anchor = current_time.replace(minute=0, second=0, microsecond=0) if current_time else None
+    if not allow_past:
+        _ensure_fresh(current_time, payload.get("utc_offset_seconds"), now_utc)
+    anchor = current_time.replace(minute=0, second=0, microsecond=0) if current_time and not allow_past else None
 
-    rows = []
-    for i, raw_time in enumerate(hourly_raw["time"]):
-        t = _parse_time(raw_time)
-        if t is None:
-            continue
-        if anchor is not None and not allow_past and t < anchor:
-            continue
-        row = {"time": t.strftime("%Y-%m-%dT%H:%M")}
-        for key in FIELDS:
-            series = hourly_raw.get(key)
-            row[key] = _num(series[i]) if isinstance(series, list) and i < len(series) else None
-        rows.append(row)
-    rows = rows[:MAX_FORECAST_HOURS]
+    rows = _parse_rows(hourly_raw, anchor)
     if not rows:
         raise DataUnavailable("The forecast has no usable time points.")
     if not any(row[key] is not None for row in rows for key in FIELDS):
@@ -210,7 +233,7 @@ def parse_air_quality(payload: dict, now_utc: datetime | None = None, allow_past
     return {
         "provider": PROVIDER,
         "timezone": clean_text(payload.get("timezone") or "", 60) or "local time",
-        "units": units,
+        "units": _parse_units(payload),
         "current": {
             "time": current_time.strftime("%Y-%m-%dT%H:%M") if current_time else None,
             "values": {key: _num(current_raw.get(key)) for key in FIELDS},
@@ -221,18 +244,21 @@ def parse_air_quality(payload: dict, now_utc: datetime | None = None, allow_past
     }
 
 
-def fetch_air_quality(latitude, longitude) -> dict:
-    """Fetch and validate the forecast for a place. Raises ValueError/DataUnavailable."""
+def fetch_air_quality(latitude: object, longitude: object, now_utc: datetime | None = None) -> dict[str, Any]:
+    """Fetch and validate the forecast for a place. Raises ValueError/DataUnavailable.
+
+    ``now_utc`` is the clock used for the freshness check; it defaults to the real time.
+    """
     lat, lon = validate_coordinates(latitude, longitude)
     names = ",".join(FIELDS)
     payload = _get_json(AIR_QUALITY_URL, {
         "latitude": round(lat, 4), "longitude": round(lon, 4),
         "current": names, "hourly": names, "timezone": "auto", "forecast_days": 2,
     })
-    return parse_air_quality(payload)
+    return parse_air_quality(payload, now_utc=now_utc)
 
 
-def load_sample() -> dict:
+def load_sample() -> dict[str, Any]:
     """Load the bundled demo data. Always labelled as sample, never used silently."""
     try:
         payload = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))

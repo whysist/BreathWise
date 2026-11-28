@@ -1,7 +1,9 @@
 import re
+from datetime import time
 
 import pytest
 
+from breathewise import formatting as f
 from breathewise import recommendations as rm
 
 FIELDS = {"id", "category", "title", "action", "reason", "expected_direction_of_impact",
@@ -251,8 +253,7 @@ def test_invalid_enums_and_times_rejected(field, value):
 
 
 def test_valid_preferences_normalised():
-    from datetime import time
-    clean = rm.validate_preferences(prefs(departure_time=time(7, 5), distance_km=0, purifier="not_set"))
+    clean = rm.validate_preferences(prefs(departure_time=time(7, 5), distance_km=0, purifier="unsure"))
     assert clean["departure_time"] == "07:05" and clean["distance_km"] is None and clean["purifier"] == "unsure"
     assert rm.validate_preferences(prefs(distance_km=0))["distance_km"] is None
     assert rm.validate_preferences(prefs(distance_km=12.5))["distance_km"] == 12.5
@@ -304,7 +305,6 @@ def test_recommendations_name_the_metric_in_use():
 
 
 def test_aqi_category_bands_and_missing():
-    from breathewise import formatting as f
     assert f.aqi_category(None) is None
     assert f.aqi_category(50)["label"] == "Good"
     assert f.aqi_category(51)["label"] == "Moderate"

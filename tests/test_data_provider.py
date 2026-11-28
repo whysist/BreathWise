@@ -113,7 +113,7 @@ def test_sample_data_is_labelled_and_never_live():
 # ---- HTTP ------------------------------------------------------------------
 def test_fetch_air_quality_uses_fixed_host_and_params(monkeypatch):
     calls = patch_get(monkeypatch, FakeResponse(200, make_payload()))
-    data = dp.fetch_air_quality(28.6, 77.2)
+    data = dp.fetch_air_quality(28.6, 77.2, now_utc=NOW)
     url, params, timeout = calls[0]
     assert url == dp.AIR_QUALITY_URL and url.startswith("https://air-quality-api.open-meteo.com/")
     assert params["timezone"] == "auto" and params["forecast_days"] == 2
@@ -131,7 +131,7 @@ def test_server_error_retries_once_then_controlled_error(monkeypatch):
 
 def test_transient_failure_then_success(monkeypatch):
     patch_get(monkeypatch, requests.ConnectionError("boom"), FakeResponse(200, make_payload()))
-    assert dp.fetch_air_quality(28.6, 77.2)["hourly"]
+    assert dp.fetch_air_quality(28.6, 77.2, now_utc=NOW)["hourly"]
 
 
 def test_timeout_is_controlled_error(monkeypatch):
@@ -226,3 +226,22 @@ def test_missing_aqi_is_none_not_computed_from_pollutants():
 
 def test_sample_data_includes_aqi():
     assert dp.load_sample()["current"]["values"]["us_aqi"] is not None
+
+
+# ---- place labels from the URL -------------------------------------------------
+@pytest.mark.parametrize("name", ["Hyderabad, Telangana, India", "São Paulo", "St. John's (Newfoundland)",
+                                  "Saint-Denis", "Xi’an"])
+def test_safe_place_label_keeps_real_place_names(name):
+    assert dp.safe_place_label(name) == name
+
+
+@pytest.mark.parametrize("hostile", ["![x](http://evil.example/p.png)", "[click](http://evil.example)",
+                                     "<b>x</b>", "<script>alert(1)</script>", "*_`#>[]!<" * 50])
+def test_safe_place_label_drops_markup_and_links(hostile):
+    out = dp.safe_place_label(hostile)
+    assert not set(out) & set("[]!<>*_`#:/\\")  # no Markdown, HTML or URL syntax can survive
+
+
+def test_safe_place_label_collapses_whitespace_and_caps_length():
+    assert dp.safe_place_label("a\x00b\n\nc") == "a b c"
+    assert len(dp.safe_place_label("x" * 500)) == dp.MAX_LABEL_LEN

@@ -1,4 +1,6 @@
+import httpx
 import pytest
+from google.genai import errors
 
 from breathewise import assistant, data_provider
 from breathewise import recommendations as rm
@@ -29,17 +31,16 @@ class FakeClient:
 
 def test_missing_key_uses_template_fallback(context):
     result = assistant.explain(context, "why?", None, "some-model")
-    assert result["used_ai"] is False and "disabled" in result["note"]
+    assert "disabled" in result["note"]
     assert result["text"] == assistant.template_explanation(context)
 
 
 def test_missing_model_uses_fallback(context):
     result = assistant.explain(context, None, "key", "")
-    assert result["used_ai"] is False and "GEMINI_MODEL" in result["note"]
+    assert "GEMINI_MODEL" in result["note"]
 
 
 def _api_error(code):
-    from google.genai import errors
     cls = errors.ClientError if code < 500 else errors.ServerError
     return cls(code, {"error": {"message": "secret-key-AIza123 traceback details", "status": "X"}})
 
@@ -49,13 +50,14 @@ def _api_error(code):
     (lambda: _api_error(403), "rejected"),
     (lambda: _api_error(401), "rejected"),
     (lambda: _api_error(500), "could not be produced"),
-    (lambda: type("ConnectError", (Exception,), {})("AIza secret traceback details"), "could not be reached"),
-    (lambda: type("ReadTimeout", (Exception,), {})("AIza secret traceback details"), "could not be reached"),
+    (lambda: httpx.ConnectError("AIza secret traceback details"), "could not be reached"),
+    (lambda: httpx.ReadTimeout("AIza secret traceback details"), "could not be reached"),
+    (lambda: TimeoutError("AIza secret traceback details"), "could not be reached"),
     (lambda: ValueError("AIza secret traceback details"), "could not be produced"),
 ])
 def test_llm_failure_uses_fallback_without_leaking_details(context, make_error, fragment):
     result = assistant.explain(context, "q", "key", "m", client=FakeClient(error=make_error()))
-    assert result["used_ai"] is False and fragment in result["note"]
+    assert fragment in result["note"]
     shown = result["note"] + result["text"]
     assert "AIza" not in shown and "traceback" not in shown
     assert result["text"] == assistant.template_explanation(context)
@@ -63,13 +65,13 @@ def test_llm_failure_uses_fallback_without_leaking_details(context, make_error, 
 
 def test_empty_llm_response_uses_fallback(context):
     result = assistant.explain(context, "q", "sk-test", "m", client=FakeClient(text="   "))
-    assert result["used_ai"] is False
+    assert result["note"] and result["text"] == assistant.template_explanation(context)
 
 
 def test_successful_call_shape_and_privacy(context):
     client = FakeClient("Plain **markdown** <script>alert(1)</script> ![x](http://evil/a.png)")
     result = assistant.explain(context, "Is it ok to jog?", "sk-test", "my-model", client=client)
-    assert result["used_ai"] is True and result["note"] is None
+    assert result["note"] is None
     assert "<script>" not in result["text"] and "http://evil" not in result["text"]
     call = client.calls[0]
     assert call["model"] == "my-model"
