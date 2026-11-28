@@ -81,6 +81,16 @@ def test_plan_reflects_the_entered_routine(monkeypatch):
     assert "18 km" in body and "Motorcycle" in body and "solid fuel" in body and "young children" in body
 
 
+def test_outdoor_exercise_time_can_be_selected_before_building_a_plan(monkeypatch):
+    no_network(monkeypatch)
+    at = sample_app()
+    at.radio(key="pref_exercise").set_value("outdoors").run()
+    at.radio(key="pref_exercise_time").set_value("evening").run()
+    click_build(at)
+    assert not at.exception
+    assert "Your plan for today" in [h.value for h in at.header]
+
+
 def test_work_from_home_hides_commute_section(monkeypatch):
     no_network(monkeypatch)
     at = sample_app()

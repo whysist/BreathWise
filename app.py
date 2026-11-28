@@ -251,9 +251,9 @@ def ask_routine() -> dict[str, Any]:
                         format_func=_labels(recs_mod.EXERCISE_OPTIONS), horizontal=True, key="pref_exercise")
     exercise_time = "flexible"
     if exercise == "outdoors":
-        exercise_time = st.radio("When do you usually exercise outdoors?", list(recs_mod.EXERCISE_TIME_OPTIONS),
-                                 format_func=_labels(recs_mod.EXERCISE_TIME_OPTIONS), horizontal=True,
-                                 key="pref_exercise_time")
+        exercise_time = (st.radio("When do you usually exercise outdoors?", list(recs_mod.EXERCISE_TIME_OPTIONS),
+                                  format_func=_labels(recs_mod.EXERCISE_TIME_OPTIONS), horizontal=True,
+                                  key="pref_exercise_time") or exercise_time)
 
     st.markdown("**2 · At home**")
     cooking = st.radio("How do you mostly cook?", list(recs_mod.COOKING_OPTIONS), index=3,
@@ -397,6 +397,8 @@ def render_chart(forecast: dict) -> None:
     hourly, units = forecast["hourly"], forecast["units"]
     c_metric, c_span = st.columns([3, 2], vertical_alignment="bottom")
     metric = c_metric.selectbox("What to chart", list(FIELDS), format_func=_labels(FIELDS))
+    if metric is None:
+        return
     span = c_span.radio("Time span", [SPAN_24H, SPAN_48H], horizontal=True)
     shown = hourly[:24] if span == SPAN_24H else hourly
     series = [(row["time"], row[metric]) for row in shown if row[metric] is not None]
